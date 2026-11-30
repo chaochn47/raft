@@ -2910,6 +2910,91 @@ func TestNewLeaderPendingConfig(t *testing.T) {
 	}
 }
 
+// TestConfChangeCommitIndexLost reproduces conflicting commits after a follower
+// persists two configuration entries but loses the commit index in a crash.
+func TestConfChangeCommitIndexLost(t *testing.T) {
+	nt := newNetwork(nil, nil, nil)
+	for _, id := range []uint64{4, 5} {
+		nt.storage[id] = newTestMemoryStorage(withPeers(1, 2, 3))
+		nt.peers[id] = newTestRaft(id, 10, 1, nt.storage[id])
+	}
+	nt.send(&pb.Message{From: new(uint64(1)), To: new(uint64(1)), Type: pb.MsgHup.Enum()})
+	a, b := nt.peers[1].(*raft), nt.peers[2].(*raft)
+	nextEnts(b, nt.storage[2])
+	require.NoError(t, nt.storage[2].SetHardState(b.hardState()))
+
+	// Apply each committed change before proposing the next one.
+	apply := func(id uint64) {
+		r := nt.peers[id].(*raft)
+		for _, e := range nextEnts(r, nt.storage[id]) {
+			if e.GetType() == pb.EntryConfChange {
+				cc := &pb.ConfChange{}
+				require.NoError(t, proto.Unmarshal(e.GetData(), cc))
+				r.applyConfChange(cc.AsV2())
+			}
+		}
+	}
+	// Node 2 receives AddNode(4), but not its commit index. Hold the message
+	// carrying AddNode(5) and commit=2 so we can crash during its persistence.
+	var crashMsg *pb.Message
+	nt.msgHook = func(m *pb.Message) bool {
+		if m.GetTo() == 2 && m.GetCommit() >= 2 {
+			if m.GetCommit() == 2 && len(m.GetEntries()) > 0 && m.GetEntries()[0].GetIndex() == 3 {
+				crashMsg = m
+			}
+			return false
+		}
+		return true
+	}
+	for _, id := range []uint64{4, 5} {
+		cc := &pb.ConfChange{Type: pb.ConfChangeAddNode.Enum(), NodeId: new(id)}
+		data, err := proto.Marshal(cc)
+		require.NoError(t, err)
+		nt.send(&pb.Message{From: new(uint64(1)), To: new(uint64(1)), Type: pb.MsgProp.Enum(),
+			Entries: []*pb.Entry{{Type: pb.EntryConfChange.Enum(), Data: data}}})
+		for _, peer := range []uint64{1, 3, 4, 5} {
+			apply(peer)
+		}
+	}
+	require.NotNil(t, crashMsg)
+	require.NoError(t, b.Step(crashMsg))
+	require.Equal(t, uint64(2), b.raftLog.committed)
+	require.NoError(t, nt.storage[2].Append(b.raftLog.nextUnstableEnts()))
+	// Crash before SetHardState: the disk still has commit=1 and voters {1,2,3}.
+	b = newTestRaft(2, 10, 1, nt.storage[2])
+	nt.peers[2] = b
+	require.Equal(t, uint64(1), b.raftLog.committed)
+	require.Equal(t, uint64(3), b.raftLog.lastIndex())
+
+	// Partition {2,3} from {1,4,5}. The original leader commits "e" at index 4.
+	nt.msgHook = nil
+	for _, left := range []uint64{2, 3} {
+		for _, right := range []uint64{1, 4, 5} {
+			nt.cut(left, right)
+		}
+	}
+	nt.send(&pb.Message{From: new(uint64(1)), To: new(uint64(1)), Type: pb.MsgProp.Enum(),
+		Entries: []*pb.Entry{{Data: []byte("e")}}})
+	for _, id := range []uint64{1, 4, 5} {
+		require.Equal(t, uint64(4), nt.peers[id].(*raft).raftLog.committed)
+	}
+
+	// Without the fix, node 2 wins with {2,3} and commits its empty entry at 4.
+	nt.send(&pb.Message{From: new(uint64(2)), To: new(uint64(2)), Type: pb.MsgHup.Enum()})
+	require.Equal(t, StateLeader, a.state)
+	t.Logf("node 1: %s, term %d, commit %d; node 2: %s, term %d, commit %d",
+		a.state, a.Term, a.raftLog.committed, b.state, b.Term, b.raftLog.committed)
+	// Compare entries delivered for application, not just leader states.
+	for _, id := range []uint64{1, 2, 3, 4, 5} {
+		for _, e := range nextEnts(nt.peers[id].(*raft), nt.storage[id]) {
+			if e.GetIndex() == 4 {
+				t.Logf("node %d applies index 4: term %d, data %q", id, e.GetTerm(), e.GetData())
+				assert.Equal(t, []byte("e"), e.GetData(), "node %d applied a conflicting entry at index 4 (term %d)", id, e.GetTerm())
+			}
+		}
+	}
+}
+
 // TestAddNode tests that addNode could update nodes correctly.
 func TestAddNode(t *testing.T) {
 	r := newTestRaft(1, 10, 1, newTestMemoryStorage(withPeers(1)))
